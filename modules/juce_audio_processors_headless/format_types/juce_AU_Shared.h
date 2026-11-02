@@ -609,7 +609,17 @@ struct AudioUnitHelpers
        #endif
     }
 
+    static ump::PacketProtocol getPacketProtocol (AudioProcessor::MidiFormat format) noexcept
+    {
+        return format == AudioProcessor::MidiFormat::umpMidi2 ? ump::PacketProtocol::MIDI_2_0 : ump::PacketProtocol::MIDI_1_0;
+    }
+
    #if JUCE_APPLE_MIDI_EVENT_LIST_SUPPORTED
+    static MIDIProtocolID getMIDIProtocol (AudioProcessor::MidiFormat format) noexcept
+    {
+        return format == AudioProcessor::MidiFormat::umpMidi2 ? kMIDIProtocol_2_0 : kMIDIProtocol_1_0;
+    }
+
     class ScopedMIDIEventListBlock
     {
     public:
@@ -671,6 +681,39 @@ struct AudioUnitHelpers
 
         bool trySend (const MidiBuffer& buffer, int64_t baseTimeStamp)
         {
+            return trySendPackets (kMIDIProtocol_1_0, baseTimeStamp, [&] (const auto& addPacket)
+            {
+                for (const auto metadata : buffer)
+                {
+                    toUmp1Converter.convert ({ 0, metadata.asSpan() }, [&] (const ump::View& view)
+                    {
+                        addPacket (view, metadata.samplePosition);
+                    });
+                }
+            });
+        }
+
+        bool trySend (const UMPBuffer& buffer, int64_t baseTimeStamp, MIDIProtocolID protocol)
+        {
+            [[maybe_unused]] const auto otherProtocol = protocol == kMIDIProtocol_2_0 ? ump::Utils::MessageKind::channelVoice1
+                                                                                      : ump::Utils::MessageKind::channelVoice2;
+
+            return trySendPackets (protocol, baseTimeStamp, [&] (const auto& addPacket)
+            {
+                for (const auto metadata : buffer)
+                {
+                    // If this is hit, a channel voice packet doesn't use the protocol of the list
+                    jassert (ump::Utils::getMessageType (metadata.packet[0]) != otherProtocol);
+
+                    addPacket (metadata.packet, metadata.samplePosition);
+                }
+            });
+        }
+
+    private:
+        template <typename AddPackets>
+        bool trySendPackets (MIDIProtocolID protocol, int64_t baseTimeStamp, AddPackets&& addPackets)
+        {
             if (! block)
                 return false;
 
@@ -680,7 +723,7 @@ struct AudioUnitHelpers
             const auto init = [&]
             {
                 JUCE_BEGIN_IGNORE_WARNINGS_GCC_LIKE ("-Wunguarded-availability-new")
-                end = MIDIEventListInit (&stackList, kMIDIProtocol_1_0);
+                end = MIDIEventListInit (&stackList, protocol);
                 JUCE_END_IGNORE_WARNINGS_GCC_LIKE
             };
 
@@ -707,27 +750,23 @@ struct AudioUnitHelpers
 
             init();
 
-            for (const auto metadata : buffer)
+            addPackets ([&] (const ump::View& view, int timeStamp)
             {
-                toUmp1Converter.convert ({ 0, metadata.asSpan() }, [&] (const ump::View& view)
-                {
-                    add (view, metadata.samplePosition);
+                add (view, timeStamp);
 
-                    if (end != nullptr)
-                        return;
+                if (end != nullptr)
+                    return;
 
-                    send();
-                    init();
-                    add (view, metadata.samplePosition);
-                });
-            }
+                send();
+                init();
+                add (view, timeStamp);
+            });
 
             send();
 
             return true;
         }
 
-    private:
         ScopedMIDIEventListBlock block;
         ump::ToUMP1Converter toUmp1Converter;
     };

@@ -249,6 +249,8 @@ public:
         audioBuffer.release();
         midiEvents.clear();
         incomingEvents.clear();
+        umpEvents.clear();
+        incomingUmpEvents.clear();
         prepared = false;
     }
 
@@ -277,6 +279,26 @@ public:
             midiEvents.clear();
             incomingEvents.ensureSize (2048);
             incomingEvents.clear();
+
+            {
+                // The host may call MIDIEventList() on another thread, and it depends on the format
+                const ScopedLock sl (incomingMidiLock);
+                midiFormat = juceFilter->getMidiFormat();
+
+                if (receivesUMP())
+                {
+                    const auto protocol = AudioUnitHelpers::getPacketProtocol (midiFormat);
+
+                    umpEvents.ensureSize (2048);
+                    umpEvents.clear();
+                    incomingUmpEvents.ensureSize (2048);
+                    incomingUmpEvents.clear();
+                    packetDispatcher.reset();
+                    eventListToPackets = ump::GenericUMPConverter { protocol };
+                    midiToPackets = ump::GenericUMPConverter { protocol };
+                    packetsToMidi.reset();
+                }
+            }
 
             prepared = true;
         }
@@ -636,8 +658,9 @@ public:
                #if JUCE_APPLE_MIDI_EVENT_LIST_SUPPORTED
                 case kAudioUnitProperty_AudioUnitMIDIProtocol:
                 {
-                    // This will become configurable in the future
-                    *static_cast<SInt32*> (outData) = kMIDIProtocol_1_0;
+                    // Hosts may ask for this before Initialize(), when midiFormat isn't set yet
+                    const auto format = juceFilter != nullptr ? juceFilter->getMidiFormat() : AudioProcessor::MidiFormat::midiBuffer;
+                    *static_cast<SInt32*> (outData) = AudioUnitHelpers::getMIDIProtocol (format);
                     return noErr;
                 }
                #endif
@@ -1543,10 +1566,22 @@ public:
             const ScopedLock sl (incomingMidiLock);
             midiEvents.clear();
             incomingEvents.swapWith (midiEvents);
+            umpEvents.clear();
+            incomingUmpEvents.swapWith (umpEvents);
         }
 
         // process audio
-        processBlock (audioBuffer.getBuffer (nFrames), midiEvents);
+        if (receivesUMP())
+        {
+            // Messages from HandleMIDIEvent() and HandleSysEx() join the packets from MIDIEventList()
+            umpEvents.addFromMidiBuffer (midiEvents, midiToPackets);
+            midiEvents.clear();
+            processBlock (audioBuffer.getBuffer (nFrames), umpEvents);
+        }
+        else
+        {
+            processBlock (audioBuffer.getBuffer (nFrames), midiEvents);
+        }
 
         // copy back
         {
@@ -1559,6 +1594,7 @@ public:
             pushMidiOutput (nFrames);
 
         midiEvents.clear();
+        umpEvents.clear();
 
         return noErr;
     }
@@ -1609,13 +1645,27 @@ public:
 
         for (uint32_t i = 0; i < list->numPackets; ++i)
         {
-            toBytestreamDispatcher.dispatch ({ reinterpret_cast<const uint32_t*> (packet->words),
-                                               (size_t) packet->wordCount },
-                                             static_cast<double> (packet->timeStamp + inOffsetSampleFrame),
-                                             [this] (const ump::BytesOnGroup& x, double t)
-                                             {
-                                                 incomingEvents.addEvent ({ x.bytes.data(), (int) x.bytes.size(), t }, (int) t);
-                                             });
+            const Span<const uint32_t> words { reinterpret_cast<const uint32_t*> (packet->words), (size_t) packet->wordCount };
+            const auto timeStamp = static_cast<double> (packet->timeStamp + inOffsetSampleFrame);
+
+            if (receivesUMP())
+            {
+                // Channel voice packets in the other protocol are translated, and other packets are added unchanged
+                packetDispatcher.dispatch (words, timeStamp, [this] (const ump::View& view, double t)
+                {
+                    eventListToPackets.convert (view, [&] (const ump::View& converted)
+                    {
+                        incomingUmpEvents.addPacket (converted, (int) t);
+                    });
+                });
+            }
+            else
+            {
+                toBytestreamDispatcher.dispatch (words, timeStamp, [this] (const ump::BytesOnGroup& x, double t)
+                {
+                    incomingEvents.addEvent ({ x.bytes.data(), (int) x.bytes.size(), t }, (int) t);
+                });
+            }
 
             packet = MIDIEventPacketNext (packet);
         }
@@ -2070,6 +2120,12 @@ private:
     //==============================================================================
     AudioUnitHelpers::CoreAudioBufferList audioBuffer;
     MidiBuffer midiEvents, incomingEvents;
+    UMPBuffer umpEvents, incomingUmpEvents;
+    ump::Dispatcher packetDispatcher;
+    ump::GenericUMPConverter eventListToPackets { ump::PacketProtocol::MIDI_1_0 };
+    ump::GenericUMPConverter midiToPackets { ump::PacketProtocol::MIDI_1_0 };
+    ump::ToBytestreamConverter packetsToMidi { 2048 };
+    AudioProcessor::MidiFormat midiFormat = AudioProcessor::MidiFormat::midiBuffer;
     bool prepared = false, isBypassed = false, restoringState = false;
 
     //==============================================================================
@@ -2189,7 +2245,13 @@ private:
         }
     }
 
-    void processBlock (juce::AudioBuffer<float>& buffer, MidiBuffer& midiBuffer) noexcept
+    bool receivesUMP() const
+    {
+        return midiFormat != AudioProcessor::MidiFormat::midiBuffer;
+    }
+
+    template <typename MidiMessages>
+    void processBlock (juce::AudioBuffer<float>& buffer, MidiMessages& midi) noexcept
     {
         const ScopedLock sl (juceFilter->getCallbackLock());
         const ScopedPlayHead playhead { *this };
@@ -2200,26 +2262,44 @@ private:
         }
         else if (bypassParam == nullptr && isBypassed)
         {
-            juceFilter->processBlockBypassed (buffer, midiBuffer);
+            processBlockBypassedWithMidi (*juceFilter, buffer, midi);
         }
         else
         {
-            juceFilter->processBlock (buffer, midiBuffer);
+            processBlockWithMidi (*juceFilter, buffer, midi);
         }
     }
 
+    static void processBlockWithMidi (AudioProcessor& p, juce::AudioBuffer<float>& buffer, MidiBuffer& midi)            { p.processBlock (buffer, midi); }
+    static void processBlockWithMidi (AudioProcessor& p, juce::AudioBuffer<float>& buffer, UMPBuffer& packets)          { p.processBlockUMP (buffer, packets); }
+    static void processBlockBypassedWithMidi (AudioProcessor& p, juce::AudioBuffer<float>& buffer, MidiBuffer& midi)    { p.processBlockBypassed (buffer, midi); }
+    static void processBlockBypassedWithMidi (AudioProcessor& p, juce::AudioBuffer<float>& buffer, UMPBuffer& packets)  { p.processBlockBypassedUMP (buffer, packets); }
+
     void pushMidiOutput ([[maybe_unused]] UInt32 nFrames) noexcept
     {
-        if (midiEvents.isEmpty())
+        if (receivesUMP() ? umpEvents.isEmpty() : midiEvents.isEmpty())
             return;
 
        #if JUCE_APPLE_MIDI_EVENT_LIST_SUPPORTED
         if (@available (macOS 12.0, iOS 15.0, *))
         {
-            if (eventListOutput.trySend (midiEvents, (int64_t) lastTimeStamp.mSampleTime))
+            const auto baseTimeStamp = (int64_t) lastTimeStamp.mSampleTime;
+            const auto sent = receivesUMP() ? eventListOutput.trySend (umpEvents, baseTimeStamp, AudioUnitHelpers::getMIDIProtocol (midiFormat))
+                                            : eventListOutput.trySend (midiEvents, baseTimeStamp);
+
+            if (sent)
                 return;
         }
        #endif
+
+        // A host that doesn't take event lists receives the packets as bytestream messages
+        if (receivesUMP())
+        {
+            umpEvents.addToMidiBuffer (midiEvents, packetsToMidi);
+
+            if (midiEvents.isEmpty())
+                return;
+        }
 
         if (midiCallback.midiOutputCallback)
         {
