@@ -248,6 +248,7 @@ public:
     void reset()
     {
         midiMessages.clear();
+        umpMessages.clear();
         lastTimeStamp.mSampleTime = std::numeric_limits<Float64>::max();
         lastTimeStamp.mFlags = 0;
     }
@@ -424,6 +425,20 @@ public:
         return @[];
     }
 
+   #if JUCE_APPLE_MIDI_EVENT_LIST_SUPPORTED
+    MIDIProtocolID getAudioUnitMIDIProtocol() const
+    {
+        // Hosts may ask for this before allocating render resources, when midiFormat isn't set yet
+        const auto format = getAudioProcessor().getMidiFormat();
+
+        // A processor that uses a MidiBuffer keeps the default protocol
+        if (format == AudioProcessor::MidiFormat::midiBuffer)
+            return ObjCMsgSendSuper<AUAudioUnit, MIDIProtocolID> (au, @selector (AudioUnitMIDIProtocol));
+
+        return AudioUnitHelpers::getMIDIProtocol (format);
+    }
+   #endif
+
     //==============================================================================
     AUInternalRenderBlock   getInternalRenderBlock()      const { return internalRenderBlock; }
     AURenderContextObserver getInternalContextObserver()  const { return renderContextObserver; }
@@ -562,6 +577,20 @@ public:
 
         midiMessages.ensureSize (2048);
         midiMessages.clear();
+
+        midiFormat = processor.getMidiFormat();
+
+        if (receivesUMP())
+        {
+            const auto protocol = AudioUnitHelpers::getPacketProtocol (midiFormat);
+
+            umpMessages.ensureSize (2048);
+            umpMessages.clear();
+            packetDispatcher.reset();
+            eventListToPackets = ump::GenericUMPConverter { protocol };
+            midiToPackets = ump::GenericUMPConverter { protocol };
+            packetsToMidi.reset();
+        }
 
         hostMusicalContextCallback = [au musicalContextBlock];
         hostTransportStateCallback = [au transportStateBlock];
@@ -882,6 +911,11 @@ private:
 
             if (@available (macOS 10.13, *))
                 addMethod (@selector (MIDIOutputNames),                     [] (id self, SEL)                                                   { return _this (self)->getMIDIOutputNames(); });
+
+           #if JUCE_APPLE_MIDI_EVENT_LIST_SUPPORTED
+            if (@available (macOS 12, iOS 15, *))
+                addMethod (@selector (AudioUnitMIDIProtocol),               [] (id self, SEL)                                                   { return _this (self)->getAudioUnitMIDIProtocol(); });
+           #endif
 
             //==============================================================================
             addMethod (@selector (internalRenderBlock),                     [] (id self, SEL)                                                   { return _this (self)->getInternalRenderBlock(); });
@@ -1500,13 +1534,27 @@ private:
 
                     for (uint32_t i = 0; i < list.numPackets; ++i)
                     {
-                        converter.dispatch ({ reinterpret_cast<const uint32_t*> (packet->words),
-                                              (size_t) packet->wordCount },
-                                            static_cast<int> (packet->timeStamp - (MIDITimeStamp) startTime),
-                                            [this] (const ump::BytesOnGroup& x, double t)
-                                            {
-                                                midiMessages.addEvent ({ x.bytes.data(), (int) x.bytes.size(), t }, (int) t);
-                                            });
+                        const Span<const uint32_t> words { reinterpret_cast<const uint32_t*> (packet->words), (size_t) packet->wordCount };
+                        const auto timeStamp = static_cast<int> (packet->timeStamp - (MIDITimeStamp) startTime);
+
+                        if (receivesUMP())
+                        {
+                            // Channel voice packets in the other protocol are translated, and other packets are added unchanged
+                            packetDispatcher.dispatch (words, timeStamp, [this] (const ump::View& view, double t)
+                            {
+                                eventListToPackets.convert (view, [&] (const ump::View& converted)
+                                {
+                                    umpMessages.addPacket (converted, (int) t);
+                                });
+                            });
+                        }
+                        else
+                        {
+                            converter.dispatch (words, timeStamp, [this] (const ump::BytesOnGroup& x, double t)
+                            {
+                                midiMessages.addEvent ({ x.bytes.data(), (int) x.bytes.size(), t }, (int) t);
+                            });
+                        }
 
                         packet = MIDIEventPacketNext (packet);
                     }
@@ -1548,6 +1596,7 @@ private:
         {
             // process params and incoming midi (only once for a given timestamp)
             midiMessages.clear();
+            umpMessages.clear();
 
             const int numParams = juceParameters.getNumParameters();
             processEvents (realtimeEventListHead, numParams, static_cast<AUEventSampleTime> (timestamp->mSampleTime));
@@ -1643,7 +1692,17 @@ private:
             }
 
             // process audio
-            processBlock (audioBuffer.getBuffer (frameCount), midiMessages);
+            if (receivesUMP())
+            {
+                // Legacy MIDI events join the packets from MIDI event lists
+                umpMessages.addFromMidiBuffer (midiMessages, midiToPackets);
+                midiMessages.clear();
+                processBlock (audioBuffer.getBuffer (frameCount), umpMessages);
+            }
+            else
+            {
+                processBlock (audioBuffer.getBuffer (frameCount), midiMessages);
+            }
 
             sendMidi ((int64_t) (timestamp->mSampleTime + 0.5), frameCount);
         }
@@ -1662,10 +1721,17 @@ private:
             #if JUCE_APPLE_MIDI_EVENT_LIST_SUPPORTED
              if (@available (macOS 12, iOS 15, *))
              {
-                 if (eventListOutput.trySend (midiMessages, baseTimeStamp))
+                 const auto sent = receivesUMP() ? eventListOutput.trySend (umpMessages, baseTimeStamp, AudioUnitHelpers::getMIDIProtocol (midiFormat))
+                                                 : eventListOutput.trySend (midiMessages, baseTimeStamp);
+
+                 if (sent)
                      return;
              }
             #endif
+
+            // A host that doesn't take event lists receives the packets as bytestream messages
+            if (receivesUMP())
+                umpMessages.addToMidiBuffer (midiMessages, packetsToMidi);
 
             if (@available (macOS 10.13, *))
             {
@@ -1686,7 +1752,13 @@ private:
         }
     }
 
-    void processBlock (juce::AudioBuffer<float>& buffer, MidiBuffer& midiBuffer) noexcept
+    bool receivesUMP() const
+    {
+        return midiFormat != AudioProcessor::MidiFormat::midiBuffer;
+    }
+
+    template <typename MidiMessages>
+    void processBlock (juce::AudioBuffer<float>& buffer, MidiMessages& midi) noexcept
     {
         auto& processor = getAudioProcessor();
         const ScopedLock sl (processor.getCallbackLock());
@@ -1694,10 +1766,15 @@ private:
         if (processor.isSuspended())
             buffer.clear();
         else if (bypassParam == nullptr && [au shouldBypassEffect])
-            processor.processBlockBypassed (buffer, midiBuffer);
+            processBlockBypassedWithMidi (processor, buffer, midi);
         else
-            processor.processBlock (buffer, midiBuffer);
+            processBlockWithMidi (processor, buffer, midi);
     }
+
+    static void processBlockWithMidi (AudioProcessor& p, juce::AudioBuffer<float>& buffer, MidiBuffer& midi)            { p.processBlock (buffer, midi); }
+    static void processBlockWithMidi (AudioProcessor& p, juce::AudioBuffer<float>& buffer, UMPBuffer& packets)          { p.processBlockUMP (buffer, packets); }
+    static void processBlockBypassedWithMidi (AudioProcessor& p, juce::AudioBuffer<float>& buffer, MidiBuffer& midi)    { p.processBlockBypassed (buffer, midi); }
+    static void processBlockBypassedWithMidi (AudioProcessor& p, juce::AudioBuffer<float>& buffer, UMPBuffer& packets)  { p.processBlockBypassedUMP (buffer, packets); }
 
     //==============================================================================
     void valueChangedFromHost (AUParameter* param, AUValue value)
@@ -1849,6 +1926,12 @@ private:
 
     OwnedArray<BusBuffer> inBusBuffers, outBusBuffers;
     MidiBuffer midiMessages;
+    UMPBuffer umpMessages;
+    ump::Dispatcher packetDispatcher;
+    ump::GenericUMPConverter eventListToPackets { ump::PacketProtocol::MIDI_1_0 };
+    ump::GenericUMPConverter midiToPackets { ump::PacketProtocol::MIDI_1_0 };
+    ump::ToBytestreamConverter packetsToMidi { 2048 };
+    AudioProcessor::MidiFormat midiFormat = AudioProcessor::MidiFormat::midiBuffer;
     AUMIDIOutputEventBlock midiOutputEventBlock = nullptr;
 
    #if JUCE_APPLE_MIDI_EVENT_LIST_SUPPORTED
