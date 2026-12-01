@@ -80,6 +80,8 @@ public:
         bool programChanged           = false;
         /** @see withNonParameterStateChanged */
         bool nonParameterStateChanged = false;
+        /** @see withMidiControllerAssignmentsChanged */
+        bool midiControllerAssignmentsChanged = false;
 
         /** Indicates that the AudioProcessor's latency has changed.
 
@@ -122,6 +124,16 @@ public:
             @see nonParameterStateChanged
         */
         [[nodiscard]] ChangeDetails withNonParameterStateChanged (bool b) const noexcept { return with (&ChangeDetails::nonParameterStateChanged, b); }
+
+        /** Indicates that the MIDI controllers the AudioProcessor wants to receive have changed.
+
+            Only the VST3 wrapper acts on this flag. It asks
+            VST3ClientExtensions::getMidi2ControllerAssignments() for the new set, and tells the
+            host to read the plugin's controller assignments again.
+
+            @see midiControllerAssignmentsChanged, VST3ClientExtensions::getMidi2ControllerAssignments
+        */
+        [[nodiscard]] ChangeDetails withMidiControllerAssignmentsChanged (bool b) const noexcept { return with (&ChangeDetails::midiControllerAssignmentsChanged, b); }
 
         /** Returns the default set of flags that will be used when
             AudioProcessor::updateHostDisplay() is called with no arguments.

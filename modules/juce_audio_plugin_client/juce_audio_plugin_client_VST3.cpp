@@ -406,9 +406,10 @@ public:
     //==============================================================================
     enum InternalParameters
     {
-        paramPreset               = 0x70727374, // 'prst'
-        paramMidiControllerOffset = 0x6d636d00, // 'mdm*'
-        paramBypass               = 0x62797073  // 'byps'
+        paramPreset                = 0x70727374, // 'prst'
+        paramMidiControllerOffset  = 0x6d636d00, // 'mdm*'
+        paramMidi2ControllerOffset = 0x6d326300, // 'm2c*'
+        paramBypass                = 0x62797073  // 'byps'
     };
 
     //==============================================================================
@@ -836,6 +837,7 @@ static void setValueAndNotifyIfChanged (AudioProcessorParameter& param, float ne
 //==============================================================================
 class JuceVST3EditController final : public Vst::EditController,
                                      public Vst::IMidiMapping,
+                                     public Vst::IMidiMapping2,
                                     #if JUCE_VST3_MIDI2_NOTE_ON_ATTRIBUTES
                                      public Vst::INoteExpressionController,
                                     #endif
@@ -1301,6 +1303,75 @@ public:
                                            static_cast<Vst::ParamID> (numElementsInArray (parameterToMidiController))));
     }
 
+    //==============================================================================
+    // IMidiMapping2, which a host only finds on a plugin whose VST3ClientExtensions ask for MIDI 2.0
+    // controllers. Such a host may never ask IMidiMapping, so the MIDI 1.0 list repeats its answers.
+    Steinberg::uint32 PLUGIN_API getNumMidi2ControllerAssignments (Vst::BusDirections direction) override
+    {
+        return direction == Vst::kInput ? midi2ControllerProxies.getNumBound() : 0;
+    }
+
+    tresult PLUGIN_API getMidi2ControllerAssignments (Vst::BusDirections direction,
+                                                      const Vst::Midi2ControllerParamIDAssignmentList& list) override
+    {
+        if (direction != Vst::kInput)
+            return kResultFalse;
+
+        if (list.count > 0 && list.map == nullptr)
+            return kInvalidArgument;
+
+        midi2ControllerProxies.fillAssignmentList (list, midi2ControllerProxyOffset);
+        return kResultTrue;
+    }
+
+    Steinberg::uint32 PLUGIN_API getNumMidi1ControllerAssignments ([[maybe_unused]] Vst::BusDirections direction) override
+    {
+       #if JUCE_VST3_EMULATE_MIDI_CC_WITH_PARAMETERS
+        return direction == Vst::kInput ? (Steinberg::uint32) numElementsInArray (parameterToMidiController) : 0;
+       #else
+        return 0;
+       #endif
+    }
+
+    tresult PLUGIN_API getMidi1ControllerAssignments ([[maybe_unused]] Vst::BusDirections direction,
+                                                      [[maybe_unused]] const Vst::Midi1ControllerParamIDAssignmentList& list) override
+    {
+       #if JUCE_VST3_EMULATE_MIDI_CC_WITH_PARAMETERS
+        if (direction != Vst::kInput)
+            return kResultFalse;
+
+        if (list.count > 0 && list.map == nullptr)
+            return kInvalidArgument;
+
+        const auto numToWrite = jmin (list.count, (Steinberg::uint32) numElementsInArray (parameterToMidiController));
+
+        for (Steinberg::uint32 i = 0; i < numToWrite; ++i)
+        {
+            const auto& controller = parameterToMidiController[i];
+            auto& entry = list.map[i];
+            entry.pId        = midiControllerToParameter[controller.channel][controller.ctrlNumber];
+            entry.busIndex   = 0;
+            entry.channel    = (Vst::MidiChannel) controller.channel;
+            entry.controller = (Vst::CtrlNumber) controller.ctrlNumber;
+        }
+
+        return kResultTrue;
+       #else
+        return kResultFalse;
+       #endif
+    }
+
+    // Audio thread. Returns the MIDI 2.0 controller that a parameter carries, if any.
+    std::optional<Midi2ControllerProxies::Assignment> getMidi2ControllerForParameter (Vst::ParamID paramID) const noexcept
+    {
+        return midi2ControllerProxies.getAssignment ((size_t) (paramID - midi2ControllerProxyOffset));
+    }
+
+    bool isMidi2ControllerParamID (Vst::ParamID paramID) const noexcept
+    {
+        return (paramID - midi2ControllerProxyOffset) < (Vst::ParamID) midi2ControllerProxies.getNumProxies();
+    }
+
    #if JUCE_VST3_MIDI2_NOTE_ON_ATTRIBUTES
     //==============================================================================
     // The host owns the types of note expression that carry MIDI 2.0 note-on attributes, so the plugin
@@ -1605,6 +1676,10 @@ public:
         if (details.nonParameterStateChanged)
             flags |= pluginShouldBeMarkedDirtyFlag;
 
+        // The new assignments are fetched on the message thread, just before the host is told
+        if (details.midiControllerAssignmentsChanged)
+            flags |= Vst::kMidiCCAssignmentChanged;
+
         if (inSetupProcessing)
             flags &= Vst::kLatencyChanged;
 
@@ -1663,12 +1738,22 @@ private:
     MidiController parameterToMidiController[(int) numMIDIChannels * (int) Vst::kCountCtrlNumber];
     Vst::ParamID midiControllerToParameter[numMIDIChannels][Vst::kCountCtrlNumber];
 
+    // The parameters that carry the MIDI 2.0 controllers the plugin asks for, starting at
+    // midi2ControllerProxyOffset. A host lists each of them, so their number has a limit, which
+    // the docs of VST3ClientExtensions::getMaxNumMidi2ControllerAssignments() state
+    static constexpr int maxNumMidi2ControllerProxies = 4096;
+    Vst::ParamID midi2ControllerProxyOffset = 0;
+    Midi2ControllerProxies midi2ControllerProxies;
+
     void restartComponentOnMessageThread (int32 flags) override
     {
         if ((flags & pluginShouldBeMarkedDirtyFlag) != 0)
             setDirty (true);
 
         flags &= ~pluginShouldBeMarkedDirtyFlag;
+
+        if ((flags & Vst::kMidiCCAssignmentChanged) != 0)
+            updateMidi2ControllerAssignments();
 
         if (auto* handler = componentHandler.get())
             handler->restartComponent (flags);
@@ -1726,6 +1811,11 @@ private:
 
     InterfaceResultWithDeferredAddRef queryInterfaceInternal (const TUID targetIID)
     {
+        // A host that finds IMidiMapping2 may stop asking IMidiMapping, so only a plugin that asks
+        // for MIDI 2.0 controllers offers it, and every other plugin is mapped as it was before
+        if (doUIDsMatch (targetIID, Vst::IMidiMapping2::iid) && midi2ControllerProxies.getNumProxies() == 0)
+            return {};
+
         const auto result = testForMultiple (*this,
                                              targetIID,
                                              UniqueBase<FObject>{},
@@ -1734,6 +1824,7 @@ private:
                                              UniqueBase<Vst::IEditController2>{},
                                              UniqueBase<Vst::IConnectionPoint>{},
                                              UniqueBase<Vst::IMidiMapping>{},
+                                             UniqueBase<Vst::IMidiMapping2>{},
                                             #if JUCE_VST3_MIDI2_NOTE_ON_ATTRIBUTES
                                              UniqueBase<Vst::INoteExpressionController>{},
                                             #endif
@@ -1821,8 +1912,64 @@ private:
             initialiseMidiControllerMappings();
            #endif
 
+            initialiseMidi2ControllerProxies (*pluginInstance);
+
             audioProcessorChanged (pluginInstance, ChangeDetails().withParameterInfoChanged (true));
         }
+    }
+
+    // Makes the parameters that carry MIDI 2.0 controllers, as many as the plugin may ask for at
+    // once, and binds the controllers it asks for now
+    void initialiseMidi2ControllerProxies (AudioProcessor& pluginInstance)
+    {
+        if (midi2ControllerProxies.getNumProxies() > 0)
+            return;
+
+        auto* extensions = pluginInstance.getVST3ClientExtensions();
+
+        if (extensions == nullptr)
+            return;
+
+        const auto requested = extensions->getMaxNumMidi2ControllerAssignments();
+
+        // The wrapper makes no more than this many
+        jassert (requested <= maxNumMidi2ControllerProxies);
+
+        const auto numProxies = jlimit (0, maxNumMidi2ControllerProxies, requested);
+
+        if (numProxies == 0)
+            return;
+
+        midi2ControllerProxyOffset = static_cast<Vst::ParamID> (audioProcessor->isUsingManagedParameters() ? JuceAudioProcessor::paramMidi2ControllerOffset
+                                                                                                           : parameters.getParameterCount());
+
+        midi2ControllerProxies.setNumProxies ((size_t) numProxies);
+
+        for (int i = 0; i < numProxies; ++i)
+        {
+            const auto paramID = midi2ControllerProxyOffset + (Vst::ParamID) i;
+
+            // If you hit this assertion then you are very unlucky, and the hashed ID of one of the
+            // plugin's parameters is one that the wrapper uses for a MIDI 2.0 controller
+            jassert (audioProcessor->getParamForVSTParamID (paramID) == nullptr);
+
+            parameters.addParameter (new Vst::Parameter (toString ("MIDI 2.0 Controller " + String (i)),
+                                                         paramID, nullptr, 0, 0,
+                                                         0, Vst::kRootUnitId));
+        }
+
+        updateMidi2ControllerAssignments();
+    }
+
+    // Message thread. Binds the controllers that the plugin asks for now to the proxies
+    void updateMidi2ControllerAssignments()
+    {
+        if (midi2ControllerProxies.getNumProxies() == 0)
+            return;
+
+        if (auto* pluginInstance = getPluginInstance())
+            if (auto* extensions = pluginInstance->getVST3ClientExtensions())
+                midi2ControllerProxies.assign (extensions->getMidi2ControllerAssignments());
     }
 
     void initialiseMidiControllerMappings()
@@ -3642,13 +3789,39 @@ public:
                 }
                 else
                #endif
-                if (const auto change = getPointFromQueue (paramQueue, numPoints - 1))
+                if (juceVST3EditController != nullptr && juceVST3EditController->isMidi2ControllerParamID (vstParamID))
+                {
+                    for (Steinberg::int32 point = 0; point < numPoints; ++point)
+                    {
+                        if (const auto change = getPointFromQueue (paramQueue, point))
+                            addMidi2ControllerChangeToMidi (change->offsetSamples, vstParamID, change->value);
+                    }
+                }
+                else if (const auto change = getPointFromQueue (paramQueue, numPoints - 1))
                 {
                     if (auto* param = comPluginInstance->getParamForVSTParamID (vstParamID))
                         setValueAndNotifyIfChanged (*param, (float) change->value);
                 }
             }
         }
+    }
+
+    // A change to a parameter that carries a MIDI 2.0 controller goes to the plugin's MIDI input as that
+    // controller, or as its RPN or NRPN for a processor that doesn't use the MIDI 2.0 protocol
+    void addMidi2ControllerChangeToMidi (const Steinberg::int32 offsetSamples, const Vst::ParamID id, const double value)
+    {
+        const auto controller = juceVST3EditController->getMidi2ControllerForParameter (id);
+
+        // A proxy that has just been freed carries nothing until it is bound again
+        if (! controller.has_value())
+            return;
+
+        const auto value32 = MidiEventList::UMPConverter::denormaliseTo32Bit (value);
+
+        if (receivesUMP())
+            umpConverter.addMidi2Controller (umpBuffer, *controller, value32, offsetSamples);
+        else
+            Midi2ControllerProxies::addToMidiBuffer (midiBuffer, *controller, value32, offsetSamples);
     }
 
     void addParameterChangeToMidi (const Steinberg::int32 offsetSamples, const Vst::ParamID id, const double value)

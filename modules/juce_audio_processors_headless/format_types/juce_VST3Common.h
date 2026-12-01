@@ -1137,6 +1137,210 @@ private:
 };
 
 //==============================================================================
+// IMidiMapping2 passes these across the COM boundary in arrays, so their layout is the SDK's
+static_assert (sizeof (Steinberg::Vst::Midi2Controller) == 2,
+               "Steinberg::Vst::Midi2Controller must be the SDK's two bytes");
+
+/*  The parameters that carry a plugin's MIDI 2.0 Registered and Assignable Controllers from a
+    host that supports IMidiMapping2, which sends a plugin a controller as a change to the
+    parameter assigned to it.
+
+    A host lists a plugin's parameters once, so there is a fixed number of these proxies, and the
+    message thread binds the controllers the plugin wants to them. A controller that is still
+    wanted keeps its proxy. A new one takes the next free proxy after the last one taken, and a
+    proxy that the same call freed only when no other is free, so a change that the host sent
+    under the old assignments is unlikely to reach a different controller. The audio thread reads
+    a proxy's controller with one atomic load.
+*/
+class Midi2ControllerProxies
+{
+public:
+    using Assignment = VST3ClientExtensions::Midi2ControllerAssignment;
+
+    /*  Makes the given number of proxies, all free. This allocates, so it must not be called once
+        the audio thread can read a proxy.
+    */
+    void setNumProxies (size_t numProxies)
+    {
+        bindings = std::vector<std::atomic<uint32_t>> (numProxies);
+        nextToTry = 0;
+    }
+
+    size_t getNumProxies() const noexcept { return bindings.size(); }
+
+    /*  Message thread. Binds each controller in the list to a proxy, and frees the proxies of the
+        controllers that aren't in it. An entry that is out of range or repeated is ignored, and so
+        is any after the proxies have run out. Returns the number of controllers bound.
+    */
+    size_t assign (const std::vector<Assignment>& wanted)
+    {
+        std::vector<Assignment> accepted;
+        accepted.reserve (std::min (wanted.size(), bindings.size()));
+
+        for (const auto& controller : wanted)
+        {
+            if (accepted.size() == bindings.size())
+                break;
+
+            if (isInRange (controller) && std::find (accepted.begin(), accepted.end(), controller) == accepted.end())
+                accepted.push_back (controller);
+        }
+
+        std::vector<bool> isBound (accepted.size(), false);
+        std::vector<bool> wasJustFreed (bindings.size(), false);
+
+        for (size_t i = 0; i < bindings.size(); ++i)
+        {
+            const auto current = unpack (bindings[i].load (std::memory_order_relaxed));
+
+            if (! current.has_value())
+                continue;
+
+            const auto iter = std::find (accepted.begin(), accepted.end(), *current);
+
+            if (iter != accepted.end())
+            {
+                isBound[(size_t) std::distance (accepted.begin(), iter)] = true;
+                continue;
+            }
+
+            bindings[i].store (0, std::memory_order_relaxed);
+            wasJustFreed[i] = true;
+        }
+
+        const auto bindToFreeProxy = [&] (const Assignment& controller, bool canTakeJustFreed)
+        {
+            for (size_t tried = 0; tried < bindings.size(); ++tried)
+            {
+                const auto index = nextToTry;
+                nextToTry = (nextToTry + 1) % bindings.size();
+
+                if (bindings[index].load (std::memory_order_relaxed) == 0 && (canTakeJustFreed || ! wasJustFreed[index]))
+                {
+                    bindings[index].store (pack (controller), std::memory_order_relaxed);
+                    return true;
+                }
+            }
+
+            return false;
+        };
+
+        for (size_t i = 0; i < accepted.size(); ++i)
+        {
+            if (! isBound[i] && ! bindToFreeProxy (accepted[i], false))
+                bindToFreeProxy (accepted[i], true);
+        }
+
+        return accepted.size();
+    }
+
+    /*  Message thread. Returns the number of proxies that carry a controller. */
+    Steinberg::uint32 getNumBound() const noexcept
+    {
+        return (Steinberg::uint32) std::count_if (bindings.begin(), bindings.end(), [] (const auto& binding)
+        {
+            return binding.load (std::memory_order_relaxed) != 0;
+        });
+    }
+
+    /*  Message thread. Writes the proxies that carry a controller, in order, into a list that the
+        host allocated, as many as it has room for. The first proxy has the given parameter ID and
+        the rest follow it. Returns the number of entries written.
+    */
+    Steinberg::uint32 fillAssignmentList (const Steinberg::Vst::Midi2ControllerParamIDAssignmentList& list,
+                                          Steinberg::Vst::ParamID firstID) const noexcept
+    {
+        if (list.map == nullptr)
+            return 0;
+
+        Steinberg::uint32 numWritten = 0;
+
+        for (size_t i = 0; i < bindings.size() && numWritten < list.count; ++i)
+        {
+            if (const auto controller = unpack (bindings[i].load (std::memory_order_relaxed)))
+            {
+                auto& entry = list.map[numWritten++];
+                entry.pId                   = firstID + (Steinberg::Vst::ParamID) i;
+                entry.busIndex              = 0;
+                entry.channel               = (Steinberg::Vst::MidiChannel) controller->channel;
+                entry.controller.bank       = (Steinberg::uint8) (controller->bank & 0x7f);
+                entry.controller.registered = controller->registered ? 1 : 0;
+                entry.controller.index      = (Steinberg::uint8) (controller->index & 0x7f);
+                entry.controller.reserved   = 0;
+            }
+        }
+
+        return numWritten;
+    }
+
+    /*  Audio thread. Returns the controller that a proxy carries, or nothing if it's free. */
+    std::optional<Assignment> getAssignment (size_t proxyIndex) const noexcept
+    {
+        if (proxyIndex >= bindings.size())
+            return {};
+
+        return unpack (bindings[proxyIndex].load (std::memory_order_relaxed));
+    }
+
+    /*  The control changes that make up a controller in MIDI 1.0, as {number, value} pairs: 101
+        and 100 for a Registered Controller or 99 and 98 for an Assignable one, holding its bank
+        and index, then the 14-bit value in 6 and 38.
+    */
+    static std::array<std::pair<uint8_t, uint8_t>, 4> getControlChanges (const Assignment& controller,
+                                                                         uint32_t value32) noexcept
+    {
+        const auto value14 = ump::Conversion::scaleTo14 (value32);
+
+        return { { { (uint8_t) (controller.registered ? 101 : 99), (uint8_t) (controller.bank & 0x7f) },
+                   { (uint8_t) (controller.registered ? 100 : 98), (uint8_t) (controller.index & 0x7f) },
+                   { (uint8_t) 6,  (uint8_t) (value14 >> 7) },
+                   { (uint8_t) 38, (uint8_t) (value14 & 0x7f) } } };
+    }
+
+    /*  Adds a controller's change to a MidiBuffer, for a processor that doesn't use Universal MIDI
+        Packets, as the four control changes of its RPN or NRPN.
+    */
+    static void addToMidiBuffer (MidiBuffer& result, const Assignment& controller, uint32_t value32, int sampleOffset)
+    {
+        for (const auto& [number, value] : getControlChanges (controller, value32))
+            result.addEvent (MidiMessage::controllerEvent ((controller.channel & 0xf) + 1, number, value), sampleOffset);
+    }
+
+private:
+    static constexpr uint32_t boundFlag = (uint32_t) 1 << 31;
+
+    static bool isInRange (const Assignment& controller) noexcept
+    {
+        return controller.channel < 16 && controller.bank < 128 && controller.index < 128;
+    }
+
+    static uint32_t pack (const Assignment& controller) noexcept
+    {
+        return boundFlag
+             | ((uint32_t) controller.channel << 16)
+             | (controller.registered ? ((uint32_t) 1 << 15) : 0)
+             | ((uint32_t) controller.bank << 7)
+             | (uint32_t) controller.index;
+    }
+
+    static std::optional<Assignment> unpack (uint32_t word) noexcept
+    {
+        if ((word & boundFlag) == 0)
+            return {};
+
+        Assignment controller;
+        controller.channel    = (uint8_t) ((word >> 16) & 0xf);
+        controller.registered = ((word >> 15) & 1) != 0;
+        controller.bank       = (uint8_t) ((word >> 7) & 0x7f);
+        controller.index      = (uint8_t) (word & 0x7f);
+        return controller;
+    }
+
+    std::vector<std::atomic<uint32_t>> bindings;
+    size_t nextToTry = 0;
+};
+
+//==============================================================================
 class MidiEventList  : public Steinberg::Vst::IEventList
 {
 public:
@@ -1713,9 +1917,40 @@ public:
         addOrHoldPacket (result, ump::View (packet.data()), sampleOffset);
     }
 
+    /*  Adds the packets for a change to a parameter that carries a MIDI 2.0 controller from
+        IMidiMapping2 (see Midi2ControllerProxies). Using the MIDI 2.0 protocol, this is one
+        Registered or Assignable Controller with the full 32-bit value, which waits for
+        addPendingPackets() as the other controllers do. Using MIDI 1.0, it's the RPN or NRPN as
+        four control changes, in order.
+    */
+    void addMidi2Controller (UMPBuffer& result,
+                             const Midi2ControllerProxies::Assignment& controller,
+                             uint32_t value32,
+                             int sampleOffset)
+    {
+        const auto channel = (uint8_t) (controller.channel & 0xf);
+
+        if (protocol == ump::PacketProtocol::MIDI_2_0)
+        {
+            const auto packet = controller.registered
+                              ? ump::Factory::makeRegisteredControllerV2 (0, channel, controller.bank, controller.index, value32)
+                              : ump::Factory::makeAssignableControllerV2 (0, channel, controller.bank, controller.index, value32);
+
+            addOrHoldPacket (result, ump::View (packet.data()), sampleOffset);
+            return;
+        }
+
+        for (const auto& [number, value] : Midi2ControllerProxies::getControlChanges (controller, value32))
+        {
+            const auto packet = ump::Factory::makeControlChangeV1 (0, channel, number, value);
+            addOrHoldPacket (result, ump::View (packet.data()), sampleOffset);
+        }
+    }
+
     /*  Using the MIDI 2.0 protocol, adds the block's packets, which wait until all of its controllers
         and events have been added so that those using MIDI 1.0 are translated in time order. This
-        must be called once for each block, after toUMPBuffer() and addController().
+        must be called once for each block, after toUMPBuffer(), addController() and
+        addMidi2Controller().
     */
     void addPendingPackets (UMPBuffer& result)
     {
@@ -1728,6 +1963,14 @@ public:
         }
 
         pendingPackets.clear();
+    }
+
+    /*  The 32-bit value of a normalised VST3 value, which is what a change to a parameter that
+        carries a MIDI 2.0 controller holds.
+    */
+    static uint32_t denormaliseTo32Bit (double value) noexcept
+    {
+        return clampTo32Bit (std::round (value * max32BitValue));
     }
 
     /*  Adds an event for each packet that has an equivalent among the events that a plugin can
@@ -2141,11 +2384,6 @@ private:
     static uint32_t clampTo32Bit (double value) noexcept
     {
         return std::isnan (value) ? 0 : (uint32_t) jlimit (0.0, max32BitValue, value);
-    }
-
-    static uint32_t denormaliseTo32Bit (double value) noexcept
-    {
-        return clampTo32Bit (std::round (value * max32BitValue));
     }
 
    #if JUCE_VST3_MIDI2_NOTE_ON_ATTRIBUTES

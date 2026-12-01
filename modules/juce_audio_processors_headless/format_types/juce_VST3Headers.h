@@ -128,6 +128,7 @@ JUCE_BEGIN_IGNORE_WARNINGS_GCC_LIKE ("-W#warnings",
  #include <pluginterfaces/vst/ivsthostapplication.h>
  #include <pluginterfaces/vst/ivstmessage.h>
  #include <pluginterfaces/vst/ivstmidicontrollers.h>
+ #include <pluginterfaces/vst/ivstmidimapping2.h>
  #include <pluginterfaces/vst/ivstparameterchanges.h>
  #include <pluginterfaces/vst/ivstplugview.h>
  #include <pluginterfaces/vst/ivstprocesscontext.h>

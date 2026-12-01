@@ -1033,6 +1033,184 @@ public:
             expect (packets.data == expected.data);
         }
 
+        using Midi2Controller = Midi2ControllerProxies::Assignment;
+        const Midi2Controller muteType   { 0, true,  0x20, 0x22 };
+        const Midi2Controller muteAmount { 0, true,  0x20, 0x23 };
+        const Midi2Controller nrpn       { 3, false, 0x01, 0x02 };
+        const Midi2Controller otherRpn   { 15, true, 0x00, 0x00 };
+        const Midi2Controller otherNrpn  { 9, false, 0x7f, 0x7f };
+
+        const auto getBound = [] (const Midi2ControllerProxies& proxies)
+        {
+            std::vector<std::optional<Midi2Controller>> result;
+
+            for (size_t i = 0; i < proxies.getNumProxies(); ++i)
+                result.push_back (proxies.getAssignment (i));
+
+            return result;
+        };
+
+        beginTest ("Midi2ControllerProxies binds each controller to a proxy of its own");
+        {
+            Midi2ControllerProxies proxies;
+            proxies.setNumProxies (4);
+
+            expect (proxies.assign ({ muteType, muteAmount, nrpn }) == 3);
+            expect (proxies.getNumBound() == 3);
+            expect (getBound (proxies) == std::vector<std::optional<Midi2Controller>> { muteType, muteAmount, nrpn, std::nullopt });
+            expect (! proxies.getAssignment (4).has_value());
+        }
+
+        beginTest ("Midi2ControllerProxies keeps a controller that stays on its proxy, and takes a freed proxy last");
+        {
+            Midi2ControllerProxies proxies;
+            proxies.setNumProxies (4);
+            proxies.assign ({ muteType, muteAmount, nrpn });
+
+            // muteAmount's proxy is freed, and otherRpn takes the next proxy after the last one taken
+            expect (proxies.assign ({ nrpn, otherRpn, muteType }) == 3);
+            expect (getBound (proxies) == std::vector<std::optional<Midi2Controller>> { muteType, std::nullopt, nrpn, otherRpn });
+
+            // Only when the proxies after it are taken does the freed one carry a controller again
+            expect (proxies.assign ({ nrpn, otherRpn, muteType, otherNrpn }) == 4);
+            expect (getBound (proxies) == std::vector<std::optional<Midi2Controller>> { muteType, otherNrpn, nrpn, otherRpn });
+
+            expect (proxies.assign ({}) == 0);
+            expect (proxies.getNumBound() == 0);
+
+            // A proxy that a call frees isn't taken by that call while another is free, even when
+            // the search for a free proxy starts at it
+            Midi2ControllerProxies others;
+            others.setNumProxies (4);
+            others.assign ({ muteType, muteAmount, nrpn, otherRpn });
+            others.assign ({ muteType, muteAmount, nrpn });
+            expect (others.assign ({ muteAmount, nrpn, otherNrpn }) == 3);
+            expect (getBound (others) == std::vector<std::optional<Midi2Controller>> { std::nullopt, muteAmount, nrpn, otherNrpn });
+        }
+
+        beginTest ("Midi2ControllerProxies ignores entries out of range, repeats, and any beyond its proxies");
+        {
+            Midi2ControllerProxies proxies;
+            proxies.setNumProxies (2);
+
+            const Midi2Controller badChannel { 16, true, 0, 0 };
+            const Midi2Controller badBank    { 0, true, 128, 0 };
+            const Midi2Controller badIndex   { 0, false, 0, 128 };
+
+            expect (proxies.assign ({ badChannel, badBank, badIndex, muteType, muteType, nrpn, muteAmount }) == 2);
+            expect (getBound (proxies) == std::vector<std::optional<Midi2Controller>> { muteType, nrpn });
+
+            Midi2ControllerProxies none;
+            expect (none.assign ({ muteType }) == 0);
+            expect (! none.getAssignment (0).has_value());
+        }
+
+        beginTest ("Midi2ControllerProxies lists the proxies that carry a controller, with their parameter IDs");
+        {
+            using namespace Steinberg::Vst;
+
+            Midi2ControllerProxies proxies;
+            proxies.setNumProxies (4);
+            proxies.assign ({ muteType, nrpn });
+            proxies.assign ({ nrpn });
+
+            std::array<Midi2ControllerParamIDAssignment, 4> map {};
+            expect (proxies.fillAssignmentList ({ (Steinberg::uint32) map.size(), map.data() }, 1000) == 1);
+
+            expect (map[0].pId == 1001);
+            expect (map[0].busIndex == 0);
+            expect (map[0].channel == nrpn.channel);
+            expect (map[0].controller.bank == nrpn.bank);
+            expect (map[0].controller.index == nrpn.index);
+            expect (map[0].controller.registered == 0);
+            expect (map[0].controller.reserved == 0);
+
+            proxies.assign ({ nrpn, otherRpn, muteAmount });
+            expect (proxies.getNumBound() == 3);
+            expect (proxies.fillAssignmentList ({ 2, map.data() }, 1000) == 2);
+            expect (proxies.fillAssignmentList ({ 0, nullptr }, 1000) == 0);
+        }
+
+        beginTest ("UMPConverter turns a parameter's normalised value into a controller's 32-bit value");
+        {
+            constexpr auto max = std::numeric_limits<uint32_t>::max();
+            const auto toValue32 = [] (double value) { return MidiEventList::UMPConverter::denormaliseTo32Bit (value); };
+
+            expect (toValue32 (0.0) == 0);
+            expect (toValue32 (1.0) == max);
+            expect (toValue32 (0.5) == 0x80000000);
+            expect (toValue32 (-1.0) == 0);
+            expect (toValue32 (2.0) == max);
+            expect (toValue32 (std::numeric_limits<double>::quiet_NaN()) == 0);
+
+            for (const auto value32 : { (uint32_t) 1, (uint32_t) 0x1c000000, (uint32_t) 0x40000000, max - 1 })
+                expect (toValue32 ((double) value32 / (double) max) == value32);
+        }
+
+        beginTest ("UMPConverter sends a MIDI 2.0 processor an IMidiMapping2 controller with its full value");
+        {
+            MidiEventList::UMPConverter converter;
+            converter.reset (ump::PacketProtocol::MIDI_2_0);
+
+            // The controllers wait for the translated MIDI 1.0 ones, and take their place in time order
+            UMPBuffer packets;
+            converter.addController (packets, 1, 7, 0.5, 4);
+            converter.addMidi2Controller (packets, muteType, 0x1c000000, 5);
+            converter.addMidi2Controller (packets, nrpn, 0xffffffff, 3);
+            converter.addPendingPackets (packets);
+
+            UMPBuffer expected;
+            addPacket (expected, ump::Factory::makeAssignableControllerV2 (0, 3, 0x01, 0x02, 0xffffffff), 3);
+            addPacket (expected, ump::Factory::makeControlChangeV2 (0, 0, 7, 0x80000000), 4);
+            addPacket (expected, ump::Factory::makeRegisteredControllerV2 (0, 0, 0x20, 0x22, 0x1c000000), 5);
+
+            expect (packets.data == expected.data);
+        }
+
+        beginTest ("UMPConverter sends a MIDI 1.0 processor an IMidiMapping2 controller as its RPN or NRPN");
+        {
+            MidiEventList::UMPConverter converter;
+            converter.reset (ump::PacketProtocol::MIDI_1_0);
+
+            UMPBuffer packets;
+            converter.addMidi2Controller (packets, muteType, 0x1c000000, 3);
+            converter.addMidi2Controller (packets, nrpn, 0xffffffff, 4);
+            converter.addPendingPackets (packets);
+
+            const std::pair<int, int> rpnChanges[]  { { 101, 0x20 }, { 100, 0x22 }, { 6, 0x0e }, { 38, 0x00 } };
+            const std::pair<int, int> nrpnChanges[] { { 99, 0x01 }, { 98, 0x02 }, { 6, 0x7f }, { 38, 0x7f } };
+
+            UMPBuffer expected;
+
+            for (const auto& [number, value] : rpnChanges)
+                addPacket (expected, ump::Factory::makeControlChangeV1 (0, 0, (uint8_t) number, (uint8_t) value), 3);
+
+            for (const auto& [number, value] : nrpnChanges)
+                addPacket (expected, ump::Factory::makeControlChangeV1 (0, 3, (uint8_t) number, (uint8_t) value), 4);
+
+            expect (packets.data == expected.data);
+        }
+
+        beginTest ("Midi2ControllerProxies gives a MidiBuffer the RPN or NRPN of a controller");
+        {
+            MidiBuffer midi;
+            Midi2ControllerProxies::addToMidiBuffer (midi, muteType, 0x1c000000, 7);
+            Midi2ControllerProxies::addToMidiBuffer (midi, otherNrpn, 0x80000000, 8);
+
+            const std::pair<int, int> rpnChanges[]  { { 101, 0x20 }, { 100, 0x22 }, { 6, 0x0e }, { 38, 0x00 } };
+            const std::pair<int, int> nrpnChanges[] { { 99, 0x7f }, { 98, 0x7f }, { 6, 0x40 }, { 38, 0x00 } };
+
+            MidiBuffer expected;
+
+            for (const auto& [number, value] : rpnChanges)
+                expected.addEvent (MidiMessage::controllerEvent (1, number, value), 7);
+
+            for (const auto& [number, value] : nrpnChanges)
+                expected.addEvent (MidiMessage::controllerEvent (10, number, value), 8);
+
+            expect (midi.data == expected.data);
+        }
+
         beginTest ("UMPConverter translates MIDI 1.0 events for a MIDI 2.0 processor as it would a MidiBuffer");
         {
             using namespace Steinberg::Vst;

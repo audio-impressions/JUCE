@@ -112,6 +112,71 @@ struct VST3ClientExtensions
     */
     virtual bool getPluginHasMainInput() const  { return true; }
 
+    /** A MIDI 2.0 Registered or Assignable Controller on one MIDI channel.
+
+        @see getMidi2ControllerAssignments
+    */
+    struct Midi2ControllerAssignment
+    {
+        /** The MIDI channel, from 0 to 15. */
+        uint8_t channel = 0;
+        /** True for a Registered Controller (an RPN in MIDI 1.0), false for an Assignable
+            Controller (an NRPN in MIDI 1.0).
+        */
+        bool registered = true;
+        /** The controller's bank, from 0 to 127: the high byte of its MIDI 1.0 parameter number. */
+        uint8_t bank = 0;
+        /** The controller's index, from 0 to 127: the low byte of its MIDI 1.0 parameter number. */
+        uint8_t index = 0;
+
+        bool operator== (const Midi2ControllerAssignment& other) const noexcept
+        {
+            const auto tie = [] (const Midi2ControllerAssignment& a) { return std::tie (a.channel, a.registered, a.bank, a.index); };
+            return tie (*this) == tie (other);
+        }
+
+        bool operator!= (const Midi2ControllerAssignment& other) const noexcept { return ! operator== (other); }
+    };
+
+    /** Returns the most MIDI 2.0 controllers that getMidi2ControllerAssignments() will ever return.
+
+        The VST3 wrapper makes this many parameters to carry them when the plugin is created, and
+        a host lists a plugin's parameters only once, so the value must not change afterwards. The
+        wrapper makes no more than 4096. The default of 0 means the plugin receives no MIDI 2.0
+        controllers.
+
+        @see getMidi2ControllerAssignments
+    */
+    virtual int getMaxNumMidi2ControllerAssignments() const { return 0; }
+
+    /** Returns the MIDI 2.0 Registered and Assignable Controllers that the host should send to the
+        plugin.
+
+        VST3 sends a plugin MIDI controllers as changes to parameters that the plugin assigns to
+        them. A host that supports VST 3.8's IMidiMapping2 also sends MIDI 2.0 controllers this way.
+        The wrapper assigns one of its own parameters to each controller listed here, and turns each
+        change to that parameter back into MIDI at the change's position in the block. A processor
+        whose AudioProcessor::getMidiFormat() is AudioProcessor::MidiFormat::umpMidi2 receives a
+        Registered or Assignable Controller with the host's 32-bit value. Any other receives the
+        same RPN or NRPN as the control changes 101 and 100 (or 99 and 98), 6 and 38, with a 14-bit
+        value.
+
+        The wrapper calls this on the message thread when the plugin is created, and again after
+        the processor calls AudioProcessor::updateHostDisplay() with
+        AudioProcessorListener::ChangeDetails::withMidiControllerAssignmentsChanged(). It then asks
+        the host to read the plugin's assignments again. A controller that stays in the list keeps
+        its parameter. Only the first getMaxNumMidi2ControllerAssignments() distinct controllers
+        are used, and an entry with a channel above 15, or a bank or index above 127, is ignored.
+
+        The wrapper only offers IMidiMapping2 if getMaxNumMidi2ControllerAssignments() is above 0.
+        It then lists the same MIDI 1.0 controllers there that it lists through IMidiMapping,
+        because a host that finds the newer interface may never ask the older one. A host that
+        doesn't support IMidiMapping2 sends none of the controllers listed here.
+
+        @see getMaxNumMidi2ControllerAssignments, AudioProcessorListener::ChangeDetails::withMidiControllerAssignmentsChanged
+    */
+    virtual std::vector<Midi2ControllerAssignment> getMidi2ControllerAssignments() const { return {}; }
+
     /** This function should return a map of VST3 parameter IDs and the JUCE
         parameters they map to.
 
